@@ -89,16 +89,41 @@ fn cache_path(root: &Path, name: &str) -> PathBuf {
 /// Template names are bare slugs: lowercase alphanumerics, `-`, and `_`,
 /// starting with an alphanumeric. This keeps them unambiguous against file
 /// paths in [`resolve_reference`] and safe as filename components.
+/// Whether `value` was meant as a filesystem path rather than a template name.
+///
+/// Template names are bare words ([`validate_name`]), so any hint of path
+/// structure means the caller intended a file. Erring toward "path" is the
+/// safe direction: a mistaken path gets a clear open error naming the file,
+/// whereas a mistaken name would be silently looked up in the registry and
+/// could resolve to an unrelated template.
+///
+/// `text` is passed in rather than recomputed because the caller already holds
+/// the lossy conversion.
+fn looks_like_path(value: &Path, text: &str) -> bool {
+    value.is_absolute()
+        || value.components().count() > 1
+        || text.contains('/')
+        || text.contains('\\')
+        || text.ends_with(".toml")
+}
+
+/// Characters a policy template name may contain.
+///
+/// Uppercase is excluded rather than folded: a name becomes a filename in the
+/// template registry, so permitting both cases would let two distinct names
+/// collide on a case-insensitive filesystem.
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'
+}
+
 fn validate_name(name: &str) -> Result<()> {
-    let valid = !name.is_empty()
-        && name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
-    if !valid {
+    // An empty name yields `None` here, so this subsumes the empty check.
+    let starts_alphanumeric = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+
+    if !starts_alphanumeric || !name.chars().all(is_name_char) {
         return Err(PetriError::invalid_argument(format!(
             "invalid policy template name '{name}': use lowercase letters, digits, '-' and '_' (e.g. 'my-ci')"
         )));
@@ -450,12 +475,7 @@ pub fn resolve_reference(root: &Path, value: &Path) -> Result<PathBuf> {
     }
 
     let text = value.to_string_lossy();
-    let looks_like_path = value.is_absolute()
-        || value.components().count() > 1
-        || text.contains('/')
-        || text.contains('\\')
-        || text.ends_with(".toml");
-    if looks_like_path {
+    if looks_like_path(value, &text) {
         // Let the downstream open/canonicalize produce a clear path error.
         return Ok(value.to_path_buf());
     }

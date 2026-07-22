@@ -72,8 +72,7 @@ impl NbdServer {
                 listener.set_nonblocking(true)?;
                 let bound = listener.local_addr()?;
                 let url = format!("nbd://127.0.0.1:{}/{}", bound.port(), export_name);
-                let accept =
-                    spawn_tcp_accept(listener, disk, running.clone(), export_name, read_only);
+                let accept = spawn_accept(listener, disk, running.clone(), export_name, read_only);
                 Ok(NbdHandle {
                     url,
                     running,
@@ -89,8 +88,7 @@ impl NbdServer {
                 // Canonical NBD URI form: export in the path, socket as a query
                 // param (https://github.com/NetworkBlockDevice/nbd .../uri.md).
                 let url = format!("nbd+unix:///{}?socket={}", export_name, path.display());
-                let accept =
-                    spawn_unix_accept(listener, disk, running.clone(), export_name, read_only);
+                let accept = spawn_accept(listener, disk, running.clone(), export_name, read_only);
                 Ok(NbdHandle {
                     url,
                     running,
@@ -154,29 +152,45 @@ impl Drop for NbdHandle {
     }
 }
 
-fn spawn_tcp_accept(
-    listener: TcpListener,
-    disk: Arc<Mutex<LayeredDisk>>,
-    running: Arc<AtomicBool>,
-    export_name: Arc<String>,
-    read_only: bool,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
-        while running.load(Ordering::SeqCst) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    spawn_worker(stream, &disk, &export_name, read_only);
-                }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(ACCEPT_POLL),
-                Err(_) => break,
-            }
-        }
-    })
+/// A listener the accept loop can drive, abstracting over the transport.
+///
+/// `TcpListener` and `UnixListener` have structurally identical accept loops
+/// but no common trait in std — their `accept` methods return different
+/// address types. This is the narrowest seam that lets one loop serve both.
+trait Accept: Send + 'static {
+    type Stream: Read + Write + Send + 'static;
+
+    /// Accept one connection in blocking mode.
+    ///
+    /// The listener itself is non-blocking so the loop can poll `running` and
+    /// shut down, but each accepted stream is switched back to blocking: the
+    /// per-connection worker reads fixed-size protocol frames and would
+    /// otherwise spin on `WouldBlock`.
+    fn accept_blocking(&self) -> io::Result<Self::Stream>;
 }
 
-fn spawn_unix_accept(
-    listener: UnixListener,
+impl Accept for TcpListener {
+    type Stream = std::net::TcpStream;
+
+    fn accept_blocking(&self) -> io::Result<Self::Stream> {
+        let (stream, _) = self.accept()?;
+        let _ = stream.set_nonblocking(false);
+        Ok(stream)
+    }
+}
+
+impl Accept for UnixListener {
+    type Stream = std::os::unix::net::UnixStream;
+
+    fn accept_blocking(&self) -> io::Result<Self::Stream> {
+        let (stream, _) = self.accept()?;
+        let _ = stream.set_nonblocking(false);
+        Ok(stream)
+    }
+}
+
+fn spawn_accept<L: Accept>(
+    listener: L,
     disk: Arc<Mutex<LayeredDisk>>,
     running: Arc<AtomicBool>,
     export_name: Arc<String>,
@@ -184,11 +198,8 @@ fn spawn_unix_accept(
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         while running.load(Ordering::SeqCst) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    spawn_worker(stream, &disk, &export_name, read_only);
-                }
+            match listener.accept_blocking() {
+                Ok(stream) => spawn_worker(stream, &disk, &export_name, read_only),
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(ACCEPT_POLL),
                 Err(_) => break,
             }
@@ -300,105 +311,126 @@ fn transmission<S: Read + Write>(
 
         match req.cmd {
             CMD_DISC => return Ok(()),
-
-            CMD_READ => {
-                if req.length > MAX_REQUEST_LEN || out_of_bounds(req.offset, req.length, vsize) {
-                    write_simple_reply(stream, EINVAL, req.handle)?;
-                    stream.flush()?;
-                    continue;
-                }
-                let mut buf = vec![0u8; req.length as usize];
-                let res = disk
-                    .lock()
-                    .expect("disk mutex poisoned")
-                    .read_at(req.offset, &mut buf);
-                match res {
-                    Ok(()) => {
-                        write_simple_reply(stream, 0, req.handle)?;
-                        stream.write_all(&buf)?;
-                    }
-                    Err(_) => write_simple_reply(stream, EIO, req.handle)?,
-                }
-            }
-
-            CMD_WRITE => {
-                // Payload must be drained to keep framing intact even on error.
-                if req.length > MAX_REQUEST_LEN {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "write too large",
-                    ));
-                }
-                let mut buf = vec![0u8; req.length as usize];
-                stream.read_exact(&mut buf)?;
-                let err = if read_only {
-                    EPERM
-                } else if out_of_bounds(req.offset, req.length, vsize) {
-                    EINVAL
-                } else {
-                    let mut d = disk.lock().expect("disk mutex poisoned");
-                    match d.write_at(req.offset, &buf) {
-                        Ok(()) => {
-                            if req.flags & CMD_FLAG_FUA != 0 && d.flush().is_err() {
-                                EIO
-                            } else {
-                                0
-                            }
-                        }
-                        Err(_) => EIO,
-                    }
-                };
-                write_simple_reply(stream, err, req.handle)?;
-            }
-
+            CMD_READ => serve_read(stream, disk, vsize, &req)?,
+            CMD_WRITE => serve_write(stream, disk, vsize, read_only, &req)?,
             CMD_FLUSH => {
-                let err = match disk.lock().expect("disk mutex poisoned").flush() {
-                    Ok(()) => 0,
-                    Err(_) => EIO,
-                };
+                let err = errno_for(disk.lock().expect("disk mutex poisoned").flush());
                 write_simple_reply(stream, err, req.handle)?;
             }
-
             CMD_TRIM => {
-                let err = if read_only {
-                    EPERM
-                } else if out_of_bounds(req.offset, req.length, vsize) {
-                    EINVAL
-                } else {
-                    match disk
-                        .lock()
+                let err = guarded_write(read_only, &req, vsize, || {
+                    disk.lock()
                         .expect("disk mutex poisoned")
                         .trim(req.offset, u64::from(req.length))
-                    {
-                        Ok(()) => 0,
-                        Err(_) => EIO,
-                    }
-                };
+                });
                 write_simple_reply(stream, err, req.handle)?;
             }
-
             CMD_WRITE_ZEROES => {
-                let err = if read_only {
-                    EPERM
-                } else if out_of_bounds(req.offset, req.length, vsize) {
-                    EINVAL
-                } else {
-                    match disk
-                        .lock()
+                let err = guarded_write(read_only, &req, vsize, || {
+                    disk.lock()
                         .expect("disk mutex poisoned")
                         .write_zeroes(req.offset, u64::from(req.length))
-                    {
-                        Ok(()) => 0,
-                        Err(_) => EIO,
-                    }
-                };
+                });
                 write_simple_reply(stream, err, req.handle)?;
             }
-
             _ => write_simple_reply(stream, EINVAL, req.handle)?,
         }
         stream.flush()?;
     }
+}
+
+/// Map a disk operation's outcome onto an NBD error code. Every failure mode
+/// the disk can report collapses to EIO — the protocol has no richer vocabulary
+/// for "the storage layer refused", and the detail is already in the disk's own
+/// error path.
+fn errno_for(result: io::Result<()>) -> u32 {
+    result.map_or(EIO, |()| 0)
+}
+
+/// The guard ladder every range-modifying command shares: refuse writes to a
+/// read-only export, refuse ranges outside the disk, otherwise run `op`.
+///
+/// The order is deliberate rather than incidental. A request that is both out
+/// of bounds and aimed at a read-only export reports EPERM, so the client
+/// learns the export is read-only instead of retrying with a smaller range
+/// that would be refused just the same. Locked by
+/// `guarded_write_maps_outcomes_to_errno`.
+fn guarded_write(
+    read_only: bool,
+    req: &Request,
+    vsize: u64,
+    op: impl FnOnce() -> io::Result<()>,
+) -> u32 {
+    if read_only {
+        EPERM
+    } else if out_of_bounds(req.offset, req.length, vsize) {
+        EINVAL
+    } else {
+        errno_for(op())
+    }
+}
+
+fn serve_read<S: Read + Write>(
+    stream: &mut S,
+    disk: &Mutex<LayeredDisk>,
+    vsize: u64,
+    req: &Request,
+) -> io::Result<()> {
+    if req.length > MAX_REQUEST_LEN || out_of_bounds(req.offset, req.length, vsize) {
+        return write_simple_reply(stream, EINVAL, req.handle);
+    }
+
+    let mut buf = vec![0u8; req.length as usize];
+    let res = disk
+        .lock()
+        .expect("disk mutex poisoned")
+        .read_at(req.offset, &mut buf);
+
+    match res {
+        // The payload follows the reply header only on success; an error
+        // reply carries no data, so the client reads the next header next.
+        Ok(()) => {
+            write_simple_reply(stream, 0, req.handle)?;
+            stream.write_all(&buf)
+        }
+        Err(_) => write_simple_reply(stream, EIO, req.handle),
+    }
+}
+
+fn serve_write<S: Read + Write>(
+    stream: &mut S,
+    disk: &Mutex<LayeredDisk>,
+    vsize: u64,
+    read_only: bool,
+    req: &Request,
+) -> io::Result<()> {
+    // An oversized write is unrecoverable rather than a per-request error: the
+    // payload is already in flight, and skipping it would desynchronize the
+    // framing for every request after it. Dropping the connection is the only
+    // way to resynchronize.
+    if req.length > MAX_REQUEST_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "write too large",
+        ));
+    }
+
+    // Drained before any guard runs, for the same framing reason: the bytes
+    // belong to this request whether or not it is allowed to proceed.
+    let mut buf = vec![0u8; req.length as usize];
+    stream.read_exact(&mut buf)?;
+
+    let err = guarded_write(read_only, req, vsize, || {
+        let mut disk = disk.lock().expect("disk mutex poisoned");
+        disk.write_at(req.offset, &buf)?;
+        // FUA asks for the write to be durable before the reply, so a failed
+        // flush has to surface as a failed write.
+        if req.flags & CMD_FLAG_FUA != 0 {
+            disk.flush()?;
+        }
+        Ok(())
+    });
+    write_simple_reply(stream, err, req.handle)
 }
 
 fn export_flags(read_only: bool) -> u16 {
@@ -664,6 +696,104 @@ mod tests {
         c.disconnect().unwrap();
         server.shutdown().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Bounds are enforced on every mutating command, not just READ. All three
+    /// route through the same guard ladder, so a gap would let a client modify
+    /// storage outside the virtual disk.
+    #[test]
+    fn out_of_bounds_is_rejected_on_every_mutating_command() {
+        let dir = unique_dir();
+        let server = serve_tcp(&dir, false);
+        let (mut c, _) = Client::export_name(connect(server.url())).unwrap();
+
+        let payload = vec![0x11; BS as usize];
+        assert_eq!(c.write(VSIZE, &payload).unwrap(), EINVAL, "WRITE past end");
+        let (trim, _) = c.command(CMD_TRIM, 0, VSIZE, BS, &[]).unwrap();
+        assert_eq!(trim, EINVAL, "TRIM past end");
+        let (zeroes, _) = c.command(CMD_WRITE_ZEROES, 0, VSIZE, BS, &[]).unwrap();
+        assert_eq!(zeroes, EINVAL, "WRITE_ZEROES past end");
+
+        c.disconnect().unwrap();
+        server.shutdown().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A read-only export refuses the range-modifying commands too, not only
+    /// plain writes.
+    #[test]
+    fn read_only_export_rejects_trim_and_write_zeroes() {
+        let dir = unique_dir();
+        let server = serve_tcp(&dir, true);
+        let (mut c, _) = Client::export_name(connect(server.url())).unwrap();
+
+        let (trim, _) = c.command(CMD_TRIM, 0, 0, BS, &[]).unwrap();
+        assert_eq!(trim, EPERM);
+        let (zeroes, _) = c.command(CMD_WRITE_ZEROES, 0, 0, BS, &[]).unwrap();
+        assert_eq!(zeroes, EPERM);
+
+        c.disconnect().unwrap();
+        server.shutdown().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A FUA write asks for durability before the acknowledgement.
+    ///
+    /// This covers the flag being rejected or the extra flush corrupting the
+    /// payload — but deliberately not durability itself. `ScratchLayer::flush`
+    /// is `File::flush` (a no-op, since `File` is unbuffered) plus `sync_all`,
+    /// so removing it changes nothing any in-process reader can observe; the
+    /// difference only appears after a host crash. Asserting durability here
+    /// would need a power-loss harness, not a tighter assertion.
+    #[test]
+    fn fua_write_is_acknowledged_and_readable() {
+        let dir = unique_dir();
+        let server = serve_tcp(&dir, false);
+        let (mut c, _) = Client::export_name(connect(server.url())).unwrap();
+
+        let payload = vec![0x5A; BS as usize];
+        let (err, _) = c.command(CMD_WRITE, CMD_FLAG_FUA, 0, BS, &payload).unwrap();
+        assert_eq!(err, 0, "a FUA write must be accepted");
+
+        let (err, data) = c.read(0, BS).unwrap();
+        assert_eq!(err, 0);
+        assert_eq!(data, payload, "FUA write must not lose the payload");
+
+        c.disconnect().unwrap();
+        server.shutdown().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The guard ladder in isolation, covering what the wire tests cannot
+    /// reach: a disk operation that *fails*. `LayeredDisk` is concrete with no
+    /// injection point, so a failing backend can only be simulated here — and
+    /// "a failed write reported as success" is precisely the silent corruption
+    /// this mapping exists to prevent.
+    #[test]
+    fn guarded_write_maps_outcomes_to_errno() {
+        let in_range = Request {
+            flags: 0,
+            cmd: CMD_WRITE,
+            handle: 0,
+            offset: 0,
+            length: BS,
+        };
+        let past_end = Request {
+            offset: VSIZE,
+            ..in_range
+        };
+
+        assert_eq!(guarded_write(false, &in_range, VSIZE, || Ok(())), 0);
+        assert_eq!(guarded_write(true, &in_range, VSIZE, || Ok(())), EPERM);
+        assert_eq!(guarded_write(false, &past_end, VSIZE, || Ok(())), EINVAL);
+        assert_eq!(
+            guarded_write(false, &in_range, VSIZE, || Err(io::Error::other("boom"))),
+            EIO,
+            "a failed disk operation must never report success"
+        );
+        // Both guards apply: read-only is reported, so the client learns the
+        // export is read-only rather than retrying a smaller range.
+        assert_eq!(guarded_write(true, &past_end, VSIZE, || Ok(())), EPERM);
     }
 
     /// End-to-end: serve an export, write to it over the NBD wire, seal the

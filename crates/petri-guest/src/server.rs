@@ -294,6 +294,94 @@ fn handle_bash_command(
 /// ruleset (which the DNS proxy reads through the shared active level). Only
 /// host control frames reach this path; workload processes cannot emit dispatch
 /// frames.
+///
+/// The two axes of a `set_mode` request: a named, ordered level checked against
+/// a policy ceiling.
+///
+/// The command and network axes were previously two near-identical 28-line
+/// blocks. Unifying them matters more than the duplication it removes — this is
+/// policy enforcement, and a correction applied to one axis but not the other
+/// would be a silent bypass rather than a visible inconsistency.
+trait ModeAxis: Copy + Ord {
+    /// The `details.field` value naming this axis in a rejection frame.
+    const FIELD: &'static str;
+    /// How the axis is referred to in operator-facing messages.
+    const NOUN: &'static str;
+
+    fn from_name(name: &str) -> Option<Self>;
+    fn name(self) -> &'static str;
+}
+
+impl ModeAxis for CommandLevel {
+    const FIELD: &'static str = "mode.command";
+    const NOUN: &'static str = "command";
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::parse(name)
+    }
+
+    fn name(self) -> &'static str {
+        self.as_str()
+    }
+}
+
+impl ModeAxis for NetworkLevel {
+    const FIELD: &'static str = "mode.network";
+    const NOUN: &'static str = "network";
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::parse(name)
+    }
+
+    fn name(self) -> &'static str {
+        self.as_str()
+    }
+}
+
+/// Resolve one requested axis against its ceiling, mutating nothing.
+///
+/// The rejection travels in `Err` so the caller can validate both axes before
+/// applying either: a request that names a valid command level and an invalid
+/// network level must leave *both* untouched. It is boxed because `ResultFrame`
+/// is far larger than the `Option<L>` success value, and every caller of this
+/// function is on the cheap path.
+fn validate_axis<L: ModeAxis>(
+    requested: Option<String>,
+    ceiling: L,
+    request_id: &str,
+    started: Instant,
+) -> Result<Option<L>, Box<ResultFrame>> {
+    let Some(name) = requested else {
+        return Ok(None);
+    };
+
+    let Some(level) = L::from_name(&name) else {
+        return Err(Box::new(ResultFrame::rejected(
+            Some(request_id.to_string()),
+            elapsed_ms(started.elapsed()),
+            "invalid_request",
+            format!("unknown {} level '{name}'", L::NOUN),
+            None,
+        )));
+    };
+
+    if level > ceiling {
+        let mut details = Map::new();
+        details.insert("field".to_string(), Value::from(L::FIELD));
+        details.insert("requested".to_string(), Value::from(level.name()));
+        details.insert("max".to_string(), Value::from(ceiling.name()));
+        return Err(Box::new(ResultFrame::rejected(
+            Some(request_id.to_string()),
+            elapsed_ms(started.elapsed()),
+            "policy_denied",
+            format!("requested {} level exceeds policy ceiling", L::NOUN),
+            Some(details),
+        )));
+    }
+
+    Ok(Some(level))
+}
+
 fn handle_set_mode(
     request: DispatchRequest,
     policy: &Policy,
@@ -346,62 +434,13 @@ fn handle_set_mode(
 
     // Validate both axes before mutating any state, so a rejected frame leaves
     // the active levels untouched.
-    let new_command = match args.command {
-        Some(name) => {
-            let Some(level) = CommandLevel::parse(&name) else {
-                return ResultFrame::rejected(
-                    Some(request.id),
-                    elapsed_ms(started.elapsed()),
-                    "invalid_request",
-                    format!("unknown command level '{name}'"),
-                    None,
-                );
-            };
-            if level > policy.command.max {
-                let mut details = Map::new();
-                details.insert("field".to_string(), Value::from("mode.command"));
-                details.insert("requested".to_string(), Value::from(level.as_str()));
-                details.insert("max".to_string(), Value::from(policy.command.max.as_str()));
-                return ResultFrame::rejected(
-                    Some(request.id),
-                    elapsed_ms(started.elapsed()),
-                    "policy_denied",
-                    "requested command level exceeds policy ceiling",
-                    Some(details),
-                );
-            }
-            Some(level)
-        }
-        None => None,
+    let new_command = match validate_axis(args.command, policy.command.max, &request.id, started) {
+        Ok(level) => level,
+        Err(rejection) => return *rejection,
     };
-
-    let new_network = match args.network {
-        Some(name) => {
-            let Some(level) = NetworkLevel::parse(&name) else {
-                return ResultFrame::rejected(
-                    Some(request.id),
-                    elapsed_ms(started.elapsed()),
-                    "invalid_request",
-                    format!("unknown network level '{name}'"),
-                    None,
-                );
-            };
-            if level > policy.network.max {
-                let mut details = Map::new();
-                details.insert("field".to_string(), Value::from("mode.network"));
-                details.insert("requested".to_string(), Value::from(level.as_str()));
-                details.insert("max".to_string(), Value::from(policy.network.max.as_str()));
-                return ResultFrame::rejected(
-                    Some(request.id),
-                    elapsed_ms(started.elapsed()),
-                    "policy_denied",
-                    "requested network level exceeds policy ceiling",
-                    Some(details),
-                );
-            }
-            Some(level)
-        }
-        None => None,
+    let new_network = match validate_axis(args.network, policy.network.max, &request.id, started) {
+        Ok(level) => level,
+        Err(rejection) => return *rejection,
     };
 
     // Re-apply the nftables ruleset for the new network level first: it is the
@@ -1299,7 +1338,17 @@ mod tests {
         let result = handle_frame(set, &policy, &test_lsp(), &mut active, &net);
 
         assert_eq!(result.status, Status::Rejected);
-        assert_eq!(result.error.unwrap().code, "policy_denied");
+        let error = result.error.unwrap();
+        assert_eq!(error.code, "policy_denied");
+
+        // The details name which axis was denied and both ends of the
+        // comparison. A client uses `field` to attribute the denial, so a
+        // mislabelled axis would point it at the wrong knob.
+        let details = error.details.unwrap();
+        assert_eq!(details["field"], "mode.command");
+        assert_eq!(details["requested"], "yolo");
+        assert_eq!(details["max"], "edit");
+
         // The active level is unchanged after a rejected escalation.
         assert_eq!(active, CommandLevel::ReadOnly);
     }
