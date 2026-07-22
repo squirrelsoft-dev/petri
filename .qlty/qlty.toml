@@ -175,38 +175,29 @@ file_patterns = ["clients/go/go.mod"]
 # which is below the default --fail-level of `fmt` — not because of the
 # plugin's comment mode, which does not affect local exit status.
 
-# Swift structural findings in the VM launcher, scoped to that one file. These
-# are not deferred style nits — each was looked at, and the reasoning differs:
+# One Swift structural finding, scoped to the file that earns it.
+#
+# This block used to cover four rules across the whole 842-line main.swift,
+# deferred because crates/petri-vz had no tests and the only verification
+# available was that it compiled. That blocker is gone: the package now splits
+# into a PetriVZCore library plus a thin executable, with an XCTest suite over
+# argument parsing, the control protocol, frame reading, and VM configuration.
+#
+# type_body_length and file_length were resolved by that split, and
+# function_body_length by extracting the device-assembly helpers in
+# VMConfiguration.swift. What remains is Args.parse:
 #
 #   cyclomatic_complexity / function_body_length on Args.parse
 #     The score is 19 `case` arms of a flat CLI flag table plus the loop around
 #     it. There is no tangled control flow to unpick; extracting helpers would
 #     scatter the flag list across functions and make the accepted arguments
 #     harder to read off in one place. The lint is measuring breadth here, not
-#     depth.
-#
-#   type_body_length on VMController, and file_length
-#     Real structural debt: 316 lines and 842 respectively. But VMController is
-#     18 small methods (~17 lines each), so this is a cohesive-controller
-#     splitting decision — VM construction versus delegate callbacks and state
-#     — not a mechanical extraction.
-#
-#   function_body_length on createVirtualMachine
-#     61 lines of linear VZVirtualMachineConfiguration property assignment.
-#     Splittable, but the ordering of those assignments relative to validate()
-#     is load-bearing.
-#
-# The blocker on all three is coverage: crates/petri-vz has no tests, so the
-# only verification available is that it compiles — which says nothing about
-# whether a VM still boots. Land Swift tests around Args.parse and VM
-# configuration first, then this block can be deleted and the split done
-# against something that can fail.
+#     depth. Every arm is covered by ArgsParsingTests, so the risk the metric
+#     is proxying for is addressed directly.
 [[ignore]]
 plugins = ["swiftlint"]
 rules = [
   "swiftlint:cyclomatic_complexity",
   "swiftlint:function_body_length",
-  "swiftlint:type_body_length",
-  "swiftlint:file_length",
 ]
-file_patterns = ["crates/petri-vz/Sources/petri-vz/main.swift"]
+file_patterns = ["crates/petri-vz/Sources/PetriVZCore/Args.swift"]
