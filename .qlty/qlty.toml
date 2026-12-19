@@ -53,9 +53,40 @@ test_patterns = [
   "**/spec_*.*",
 ]
 
-# Structural smells (complexity, many-params, duplication) are a real but
-# large refactor backlog — ~40 findings today. Kept visible without failing
-# builds; flip to blocking once that backlog is worked down.
+# Structural smells (complexity, many-params, duplication), down from 43
+# findings to 34. The backlog was triaged rather than burned down, because the
+# two categories are not the same kind of problem:
+#
+#   Fixed — the ones where the metric was pointing at something real:
+#     petri-nbd/src/server.rs   complexity 53, two duplication clusters
+#                               (mass 114 and 76), and level-5 nesting all had
+#                               one root cause: command arms re-implementing a
+#                               shared guard ladder. Now one `guarded_write`.
+#     petri-guest/src/server.rs the set_mode command and network axes were two
+#                               near-identical 28-line blocks (mass 176 each).
+#                               This is policy enforcement, where a fix applied
+#                               to one axis and not the other is a silent
+#                               bypass rather than a visible inconsistency.
+#     petri/src/policy.rs       two unnamed multi-clause boolean expressions in
+#                               validation, now named predicates.
+#
+#   Kept — where the metric measures breadth, not tangled logic:
+#     "many parameters" on constructors (`bash_command`, `process`, `error`,
+#       `record_frozen_layer`, `run_image_*`) — a params struct relocates the
+#       arguments without removing what a caller must supply.
+#     "many parameters" on clients/python `create`/`run`/`list` — a public
+#       keyword-argument API; changing it breaks callers to satisfy a metric.
+#     "many returns" on `handle_frame`, `parse_sandbox_create`, `validate` —
+#       guard-clause validation ladders where each return is a distinct
+#       rejection reason. Flattening them would produce nesting, not clarity.
+#     Wire.swift level-5 nesting — the JSONValue decode chain, an else-if
+#       ladder whose ordering is pinned by tests.
+#     The 16 duplicated lines across the bootstrap/provision smoke examples —
+#       these require externally-supplied artifacts (a nocloud image and a
+#       cidata ISO) to run, so a refactor there could not be verified.
+#
+# Kept visible without failing builds. The remaining findings are a deliberate
+# position, so treat a *new* one as worth reading rather than as backlog.
 [smells]
 mode = "comment"
 
@@ -175,38 +206,29 @@ file_patterns = ["clients/go/go.mod"]
 # which is below the default --fail-level of `fmt` — not because of the
 # plugin's comment mode, which does not affect local exit status.
 
-# Swift structural findings in the VM launcher, scoped to that one file. These
-# are not deferred style nits — each was looked at, and the reasoning differs:
+# One Swift structural finding, scoped to the file that earns it.
+#
+# This block used to cover four rules across the whole 842-line main.swift,
+# deferred because crates/petri-vz had no tests and the only verification
+# available was that it compiled. That blocker is gone: the package now splits
+# into a PetriVZCore library plus a thin executable, with an XCTest suite over
+# argument parsing, the control protocol, frame reading, and VM configuration.
+#
+# type_body_length and file_length were resolved by that split, and
+# function_body_length by extracting the device-assembly helpers in
+# VMConfiguration.swift. What remains is Args.parse:
 #
 #   cyclomatic_complexity / function_body_length on Args.parse
 #     The score is 19 `case` arms of a flat CLI flag table plus the loop around
 #     it. There is no tangled control flow to unpick; extracting helpers would
 #     scatter the flag list across functions and make the accepted arguments
 #     harder to read off in one place. The lint is measuring breadth here, not
-#     depth.
-#
-#   type_body_length on VMController, and file_length
-#     Real structural debt: 316 lines and 842 respectively. But VMController is
-#     18 small methods (~17 lines each), so this is a cohesive-controller
-#     splitting decision — VM construction versus delegate callbacks and state
-#     — not a mechanical extraction.
-#
-#   function_body_length on createVirtualMachine
-#     61 lines of linear VZVirtualMachineConfiguration property assignment.
-#     Splittable, but the ordering of those assignments relative to validate()
-#     is load-bearing.
-#
-# The blocker on all three is coverage: crates/petri-vz has no tests, so the
-# only verification available is that it compiles — which says nothing about
-# whether a VM still boots. Land Swift tests around Args.parse and VM
-# configuration first, then this block can be deleted and the split done
-# against something that can fail.
+#     depth. Every arm is covered by ArgsParsingTests, so the risk the metric
+#     is proxying for is addressed directly.
 [[ignore]]
 plugins = ["swiftlint"]
 rules = [
   "swiftlint:cyclomatic_complexity",
   "swiftlint:function_body_length",
-  "swiftlint:type_body_length",
-  "swiftlint:file_length",
 ]
-file_patterns = ["crates/petri-vz/Sources/petri-vz/main.swift"]
+file_patterns = ["crates/petri-vz/Sources/PetriVZCore/Args.swift"]

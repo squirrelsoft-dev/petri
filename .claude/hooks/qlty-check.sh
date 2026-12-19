@@ -52,6 +52,26 @@ if command -v cargo >/dev/null 2>&1 && [ -f Cargo.toml ]; then
   fi
 fi
 
+# The petri-vz test suite. swiftlint checks style but never compiles or runs
+# anything, so without this the Swift half of the repo is the only part where
+# a break reaches the gate unnoticed. The suite is pure logic — no VM is
+# started — so it costs a fraction of a second once built.
+if command -v swift >/dev/null 2>&1 && [ -f crates/petri-vz/Package.swift ]; then
+  if ! swift_output="$(swift test --package-path crates/petri-vz 2>&1)"; then
+    failures="$failures"$'\n'"--- swift test (petri-vz) ---"$'\n'"$swift_output"
+  fi
+
+  # swift test re-links the executable target and ad-hoc signs it *without*
+  # entitlements, which silently disarms the helper: the binary looks fine but
+  # cannot start a VM. Re-sign so running the gate does not break the next VM
+  # smoke test. Signing is best-effort — a failure here must not block a turn.
+  helper="crates/petri-vz/.build/debug/petri-vz"
+  if [ -x "$helper" ] && command -v codesign >/dev/null 2>&1; then
+    codesign --force --sign - \
+      --entitlements crates/petri-vz/petri-vz.entitlements "$helper" >/dev/null 2>&1 || true
+  fi
+fi
+
 [ -z "$failures" ] && exit 0
 
 printf 'Checks failed. Fix these before finishing:\n%s\n' "$failures" >&2
